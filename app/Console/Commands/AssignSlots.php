@@ -21,6 +21,8 @@ class AssignSlots extends Command
 
     public function handle(SlotAssigner $assigner): int
     {
+        $released = $assigner->releaseExpired(); // BARU
+
         $count = $assigner->assignPending();
 
         // Reservasi yang jam datangnya baru saja tiba: ikon kunci box perlu hilang di layar
@@ -29,12 +31,12 @@ class AssignSlots extends Command
             ->where('arrival_time', '>', now()->subMinutes(2))
             ->exists();
 
-        if ($count > 0 || $unlocked) {
+        if ($count > 0 || $released > 0 || $unlocked) { // BARU: ditambah $released
             ParkingChanged::notify();
         }
 
         $this->info(
-            "Box dipilihkan untuk {$count} reservasi."
+            "Box dipilihkan untuk {$count} reservasi. {$released} reservasi dilepas karena lewat batas tunggu." // BARU
             . ($unlocked ? ' Ada kunci box yang baru terbuka.' : '')
         );
 
