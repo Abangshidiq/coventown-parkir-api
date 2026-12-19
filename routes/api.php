@@ -73,20 +73,20 @@ Route::middleware(['auth:sanctum', 'role:admin'])->group(function () {
 
     // Batalkan reservasi
     Route::delete('/reservations/{reservation}', [ReservationController::class, 'destroy']);
+});
 
-    // ===== BOX MOTOR (tabel terpisah dari box mobil) =====
+// ===== BOX MOTOR (tabel terpisah dari box mobil) =====
 
-    // Customer, tanpa login. Isi: code, count, capacity, label (misal "8/15")
-    Route::get('/public/motor-slots', [\App\Http\Controllers\MotorSlotController::class, 'publicIndex'])
-        ->middleware('throttle:public');
+// Customer, tanpa login. Isi: code, count, capacity, label (misal "8/15")
+Route::get('/public/motor-slots', [\App\Http\Controllers\MotorSlotController::class, 'publicIndex'])
+    ->middleware('throttle:public');
 
-    // Admin dan satpam: daftar box motor (ikut id)
-    Route::middleware(['auth:sanctum', 'role:admin,satpam'])->group(function () {
-        Route::get('/motor-slots', [\App\Http\Controllers\MotorSlotController::class, 'index']);
-    });
+// Admin dan satpam: daftar box motor (ikut id)
+Route::middleware(['auth:sanctum', 'role:admin,satpam'])->group(function () {
+    Route::get('/motor-slots', [\App\Http\Controllers\MotorSlotController::class, 'index']);
+});
 
-    // Hanya satpam: tambah/kurang motor. Kirim: delta = 1 atau -1. Ditolak (409) kalau penuh/kosong
-    Route::middleware(['auth:sanctum', 'role:satpam'])->group(function () {
-        Route::put('/motor-slots/{motorSlot}/count', [\App\Http\Controllers\MotorSlotController::class, 'updateCount']);
-    });
+// Hanya satpam: tambah/kurang motor. Kirim: delta = 1 atau -1. Ditolak (409) kalau penuh/kosong
+Route::middleware(['auth:sanctum', 'role:satpam'])->group(function () {
+    Route::put('/motor-slots/{motorSlot}/count', [\App\Http\Controllers\MotorSlotController::class, 'updateCount']);
 });
