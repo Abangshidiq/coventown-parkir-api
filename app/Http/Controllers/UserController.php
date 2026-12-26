@@ -11,9 +11,6 @@ use Illuminate\Validation\Rule;
 
 class UserController extends Controller
 {
-    /**
-     * Daftar semua akun: username, PIN, role, aktif/tidak.
-     */
     public function index(): JsonResponse
     {
         $users = User::orderBy('role')->orderBy('username')->get()
@@ -22,9 +19,6 @@ class UserController extends Controller
         return response()->json($users);
     }
 
-    /**
-     * Tambah akun baru (username, PIN, role).
-     */
     public function store(Request $request): JsonResponse
     {
         $this->lowercaseUsername($request);
@@ -47,9 +41,6 @@ class UserController extends Controller
         return response()->json($this->userData($user), 201);
     }
 
-    /**
-     * Ubah username, PIN, role, atau aktif/nonaktif (kirim hanya yang diubah).
-     */
     public function update(Request $request, User $user): JsonResponse
     {
         $this->lowercaseUsername($request);
@@ -89,7 +80,6 @@ class UserController extends Controller
 
         $user->save();
 
-        // PIN diganti atau akun dinonaktifkan: semua perangkat akun itu otomatis logout
         $nonaktif = array_key_exists('is_active', $data) && ! $data['is_active'];
         if (isset($data['pin']) || $nonaktif) {
             $this->revokeTokens($request, $user);
@@ -98,9 +88,6 @@ class UserController extends Controller
         return response()->json($this->userData($user));
     }
 
-    /**
-     * Hapus akun.
-     */
     public function destroy(Request $request, User $user): JsonResponse
     {
         if ($user->id === $request->user()->id) {
@@ -109,7 +96,7 @@ class UserController extends Controller
 
         if (Reservation::where('created_by', $user->id)->exists()) {
             return response()->json([
-                'message' => 'Akun ini masih punya reservasi aktif. Nonaktifkan saja akunnya.',
+                'message' => 'Akun ini punya riwayat reservasi. Nonaktifkan saja akunnya.',
             ], 422);
         }
 
@@ -119,9 +106,6 @@ class UserController extends Controller
         return response()->json(['message' => 'Akun dihapus.']);
     }
 
-    /**
-     * Username selalu disimpan huruf kecil.
-     */
     private function lowercaseUsername(Request $request): void
     {
         if (is_string($request->input('username'))) {
@@ -129,9 +113,6 @@ class UserController extends Controller
         }
     }
 
-    /**
-     * Hapus token akun. Kalau akun sendiri, token yang sedang dipakai dipertahankan.
-     */
     private function revokeTokens(Request $request, User $user): void
     {
         $tokens = $user->tokens();
@@ -143,9 +124,6 @@ class UserController extends Controller
         $tokens->delete();
     }
 
-    /**
-     * Bentuk data akun yang dikirim ke frontend (admin saja yang boleh melihat PIN).
-     */
     private function userData(User $user): array
     {
         return [

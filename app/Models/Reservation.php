@@ -6,38 +6,47 @@ use Illuminate\Database\Eloquent\Model;
 
 class Reservation extends Model
 {
-    /**
-     * Kolom yang boleh diisi massal.
-     */
+    public const MENUNGGU = 'menunggu';
+    public const TIBA = 'tiba';
+    public const TIBA_TERLAMBAT = 'tiba_terlambat';
+    public const TELAT = 'telat';
+    public const BATAL = 'batal';
+
     protected $fillable = [
         'customer_name',
         'plate',
+        'vehicle_type',
         'arrival_time',
+        'status',
         'slot_id',
+        'preferred_slot_id',
+        'parked_slot_code',
         'created_by',
     ];
 
-    /**
-     * Perubahan tipe data otomatis.
-     */
+    protected $attributes = [
+        'status' => self::MENUNGGU,
+    ];
+
     protected function casts(): array
     {
         return [
-            'arrival_time' => 'datetime',
+            'arrival_time'      => 'datetime',
+            'slot_id'           => 'integer',
+            'preferred_slot_id' => 'integer',
         ];
     }
 
-    /**
-     * Box yang dipilih sistem (bisa kosong = belum dapat parkir).
-     */
     public function slot()
     {
         return $this->belongsTo(Slot::class);
     }
 
-    /**
-     * Admin yang menginput reservasi.
-     */
+    public function preferredSlot()
+    {
+        return $this->belongsTo(Slot::class, 'preferred_slot_id');
+    }
+
     public function creator()
     {
         return $this->belongsTo(User::class, 'created_by');

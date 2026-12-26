@@ -11,6 +11,7 @@ use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
 class ReservationController extends Controller
@@ -19,22 +20,21 @@ class ReservationController extends Controller
     {
     }
 
-    /**
-     * Daftar reservasi (urut jam datang).
-     * Tanpa parameter: semua reservasi yang belum selesai.
-     * Dengan ?date=YYYY-MM-DD: hanya reservasi pada tanggal itu.
-     */
     public function index(Request $request): JsonResponse
     {
         $request->validate([
             'date' => ['nullable', 'date_format:Y-m-d'],
         ]);
 
-        $query = Reservation::with(['slot', 'creator'])->orderBy('arrival_time');
+        $query = Reservation::with(['slot', 'preferredSlot', 'creator'])->orderBy('arrival_time');
 
         if ($request->filled('date')) {
             $day = Carbon::createFromFormat('Y-m-d', $request->input('date'), config('app.timezone'));
             $query->whereBetween('arrival_time', [$day->copy()->startOfDay(), $day->copy()->endOfDay()]);
+        } else {
+            $query->where(fn ($q) => $q
+                ->where('arrival_time', '>=', now()->startOfDay())
+                ->orWhereIn('status', [Reservation::MENUNGGU, Reservation::TELAT]));
         }
 
         return response()->json(
@@ -42,10 +42,6 @@ class ReservationController extends Controller
         );
     }
 
-    /**
-     * Tambah reservasi: admin hanya mengisi nama, plat, dan jam datang.
-     * Box dipilih sistem: langsung kalau jam datang < 7 jam lagi, atau nanti lewat scheduler.
-     */
     public function store(Request $request): JsonResponse
     {
         $this->normalizePlate($request);
@@ -53,21 +49,33 @@ class ReservationController extends Controller
         $data = $request->validate([
             'customer_name' => ['required', 'string', 'max:100'],
             'plate'         => ['required', 'string', 'max:20', 'regex:/^[A-Z0-9 ]+$/'],
+            'vehicle_type'  => ['required', Rule::in(['mobil', 'motor'])],
             'arrival_time'  => ['required', 'date'],
+            'slot_code'     => ['nullable', 'string'],
         ]);
 
         $arrival = $this->parseArrival($data['arrival_time']);
         $this->ensureFuture($arrival);
 
+        $preferredId = null; // kosong = otomatis
+
+        if (! empty($data['slot_code'])) {
+            if ($data['vehicle_type'] !== 'mobil') {
+                $this->rejectSlot('Motor tidak memakai box parkir.');
+            }
+            $preferredId = $this->findSlotId($data['slot_code']);
+        }
+
         $reservation = Reservation::create([
-            'customer_name' => $data['customer_name'],
-            'plate'         => $data['plate'],
-            'arrival_time'  => $arrival,
-            'created_by'    => $request->user()->id,
+            'customer_name'     => $data['customer_name'],
+            'plate'             => $data['plate'],
+            'vehicle_type'      => $data['vehicle_type'],
+            'arrival_time'      => $arrival,
+            'preferred_slot_id' => $preferredId,
+            'created_by'        => $request->user()->id,
         ]);
 
-        // Kalau jam datang kurang dari 7 jam lagi, box langsung dicarikan sekarang
-        $this->tryAssign();
+        $this->assigner->syncSafely();
 
         ParkingChanged::notify();
 
@@ -77,10 +85,6 @@ class ReservationController extends Controller
         );
     }
 
-    /**
-     * Ubah nama, plat, atau jadwal (kirim hanya yang diubah).
-     * Kalau jadwal berubah, box yang sudah dipilih dilepas (kembali abu-abu).
-     */
     public function update(Request $request, Reservation $reservation): JsonResponse
     {
         $this->normalizePlate($request);
@@ -88,13 +92,16 @@ class ReservationController extends Controller
         $data = $request->validate([
             'customer_name' => ['sometimes', 'string', 'max:100'],
             'plate'         => ['sometimes', 'string', 'max:20', 'regex:/^[A-Z0-9 ]+$/'],
+            'vehicle_type'  => ['sometimes', Rule::in(['mobil', 'motor'])],
             'arrival_time'  => ['sometimes', 'date'],
+            'slot_code'     => ['nullable', 'string'],
         ]);
 
         $userId = $request->user()->id;
 
         $result = DB::transaction(function () use ($data, $reservation, $userId) {
             $reservation = $this->lockReservation($reservation);
+            $this->ensureStatus($reservation, [Reservation::MENUNGGU], 'diedit');
 
             if (isset($data['customer_name'])) {
                 $reservation->customer_name = $data['customer_name'];
@@ -109,19 +116,22 @@ class ReservationController extends Controller
                 if (! $arrival->equalTo($reservation->arrival_time)) {
                     $this->ensureFuture($arrival);
                     $reservation->arrival_time = $arrival;
-
-                    // Jadwal berubah: box dilepas, nanti dipilih ulang oleh sistem
-                    if ($reservation->slot_id) {
-                        SlotLog::create([
-                            'slot_id'     => $reservation->slot_id,
-                            'user_id'     => $userId,
-                            'from_status' => 'booked',
-                            'to_status'   => 'empty',
-                            'note'        => "Reservasi {$this->label($reservation)} diubah jadwalnya, box dilepas",
-                        ]);
-                        $reservation->slot_id = null;
-                    }
+                    $this->releaseSlot($reservation, $userId, 'diubah jadwalnya, box dilepas');
                 }
+            }
+
+            if (isset($data['vehicle_type'])) {
+                $reservation->vehicle_type = $data['vehicle_type'];
+
+                if ($data['vehicle_type'] === 'motor') {
+                    $this->releaseSlot($reservation, $userId, 'diubah jadi motor, box dilepas');
+                    $reservation->preferred_slot_id = null;
+                }
+            }
+
+            // slot_code dikirim: kode = manual, null = kembali otomatis
+            if (array_key_exists('slot_code', $data)) {
+                $this->setPreference($reservation, $data['slot_code'], $userId);
             }
 
             $reservation->save();
@@ -129,36 +139,72 @@ class ReservationController extends Controller
             return $reservation;
         }, 3);
 
-        // Jadwal baru yang sudah masuk jendela 7 jam langsung dicarikan box
-        $this->tryAssign();
+        $this->assigner->syncSafely();
 
         ParkingChanged::notify();
 
         return response()->json($this->reservationData($result->refresh()->load(['slot', 'creator'])));
     }
 
-    /**
-     * Batalkan reservasi (hanya admin). Box yang dipegang kembali abu-abu.
-     */
+    public function arrive(Request $request, Reservation $reservation): JsonResponse
+    {
+        $userId = $request->user()->id;
+
+        $result = DB::transaction(function () use ($reservation, $userId) {
+            $reservation = $this->lockReservation($reservation);
+            $this->ensureStatus($reservation, [Reservation::MENUNGGU, Reservation::TELAT], 'ditandai tiba');
+
+            if ($reservation->status === Reservation::TELAT) {
+                $reservation->update(['status' => Reservation::TIBA_TERLAMBAT]);
+
+                return $reservation;
+            }
+
+            if ($reservation->vehicle_type === 'mobil') {
+                if (! $reservation->slot_id) {
+                    abort(409, 'Belum ada slot untuk reservasi ini.');
+                }
+
+                $slot = $reservation->slot;
+                $slot->update(['status' => 'occupied']);
+
+                SlotLog::create([
+                    'slot_id'     => $slot->id,
+                    'user_id'     => $userId,
+                    'from_status' => 'booked',
+                    'to_status'   => 'occupied',
+                    'note'        => "Reservasi {$this->label($reservation)} tiba",
+                ]);
+
+                $reservation->parked_slot_code = $slot->code;
+                $reservation->slot_id = null;
+            }
+
+            $reservation->status = Reservation::TIBA;
+            $reservation->save();
+
+            return $reservation;
+        }, 3);
+
+        ParkingChanged::notify();
+
+        return response()->json($this->reservationData($result->refresh()->load(['slot', 'creator'])));
+    }
+
     public function destroy(Request $request, Reservation $reservation): JsonResponse
     {
         $userId = $request->user()->id;
 
         DB::transaction(function () use ($reservation, $userId) {
             $reservation = $this->lockReservation($reservation);
+            $this->ensureStatus($reservation, [Reservation::MENUNGGU, Reservation::TELAT], 'dibatalkan');
 
-            if ($reservation->slot_id) {
-                SlotLog::create([
-                    'slot_id'     => $reservation->slot_id,
-                    'user_id'     => $userId,
-                    'from_status' => 'booked',
-                    'to_status'   => 'empty',
-                    'note'        => "Reservasi {$this->label($reservation)} dibatalkan admin",
-                ]);
-            }
-
-            $reservation->delete();
+            $this->releaseSlot($reservation, $userId, 'dibatalkan admin');
+            $reservation->status = Reservation::BATAL;
+            $reservation->save();
         }, 3);
+
+        $this->assigner->syncSafely();
 
         ParkingChanged::notify();
 
@@ -166,40 +212,90 @@ class ReservationController extends Controller
     }
 
     /**
-     * Coba pilihkan box sekarang juga. Kalau gagal, scheduler mencoba lagi dalam semenit.
+     * Simpan box pilihan admin. Box dipasang oleh SlotAssigner saat waktunya.
      */
-    private function tryAssign(): void
+    private function setPreference(Reservation $reservation, ?string $code, int $userId): void
     {
-        try {
-            $this->assigner->assignPending();
-        } catch (\Throwable $e) {
-            report($e);
+        if (! $code) {
+            $reservation->preferred_slot_id = null;
+
+            return;
+        }
+
+        if ($reservation->vehicle_type !== 'mobil') {
+            $this->rejectSlot('Motor tidak memakai box parkir.');
+        }
+
+        $slotId = $this->findSlotId($code);
+
+        if ($reservation->preferred_slot_id === $slotId) {
+            return;
+        }
+
+        $reservation->preferred_slot_id = $slotId;
+
+        if ($reservation->slot_id !== $slotId) {
+            $this->releaseSlot($reservation, $userId, 'ganti box pilihan');
         }
     }
 
-    /**
-     * Kunci baris box (kalau ada) lalu baris reservasi, dengan urutan yang sama dengan satpam
-     * (box dulu, reservasi kemudian) agar tidak saling menunggu.
-     */
+    private function findSlotId(string $code): int
+    {
+        $id = Slot::where('code', strtoupper($code))->value('id');
+
+        if (! $id) {
+            $this->rejectSlot('Box tidak ditemukan.');
+        }
+
+        return $id;
+    }
+
+    private function rejectSlot(string $message): never
+    {
+        throw ValidationException::withMessages(['slot_code' => [$message]]);
+    }
+
+    private function releaseSlot(Reservation $reservation, int $userId, string $reason): void
+    {
+        if (! $reservation->slot_id) {
+            return;
+        }
+
+        SlotLog::create([
+            'slot_id'     => $reservation->slot_id,
+            'user_id'     => $userId,
+            'from_status' => 'booked',
+            'to_status'   => 'empty',
+            'note'        => "Reservasi {$this->label($reservation)} {$reason}",
+        ]);
+
+        $reservation->slot_id = null;
+    }
+
+    private function ensureStatus(Reservation $reservation, array $allowed, string $action): void
+    {
+        if (! in_array($reservation->status, $allowed, true)) {
+            abort(409, "Reservasi berstatus {$reservation->status} tidak bisa {$action}.");
+        }
+    }
+
     private function lockReservation(Reservation $bound): Reservation
     {
-        if ($bound->slot_id) {
-            Slot::whereKey($bound->slot_id)->lockForUpdate()->first();
+        $slotId = Reservation::whereKey($bound->id)->value('slot_id');
+
+        if ($slotId) {
+            Slot::whereKey($slotId)->lockForUpdate()->first();
         }
 
         $locked = Reservation::lockForUpdate()->findOrFail($bound->id);
 
-        // Datanya baru saja berubah (misalnya box baru dipilih sistem): minta ulangi
-        if ($locked->slot_id != $bound->slot_id) {
+        if ($locked->slot_id != $slotId) {
             abort(409, 'Data reservasi baru saja berubah, silakan coba lagi.');
         }
 
         return $locked;
     }
 
-    /**
-     * Plat selalu huruf besar dengan spasi rapi: "bg  1234 xx" menjadi "BG 1234 XX".
-     */
     private function normalizePlate(Request $request): void
     {
         if (is_string($request->input('plate'))) {
@@ -208,17 +304,11 @@ class ReservationController extends Controller
         }
     }
 
-    /**
-     * Ubah teks jam datang menjadi waktu zona aplikasi (WIB).
-     */
     private function parseArrival(string $value): Carbon
     {
         return Carbon::parse($value, config('app.timezone'))->setTimezone(config('app.timezone'));
     }
 
-    /**
-     * Jam datang baru harus di masa depan.
-     */
     private function ensureFuture(Carbon $arrival): void
     {
         if ($arrival->lte(now())) {
@@ -233,20 +323,18 @@ class ReservationController extends Controller
         return "{$reservation->customer_name} ({$reservation->plate})";
     }
 
-    /**
-     * Bentuk data reservasi yang dikirim ke frontend.
-     */
     private function reservationData(Reservation $r): array
     {
         return [
-            'id'            => $r->id,
-            'customer_name' => $r->customer_name,
-            'plate'         => $r->plate,
-            'arrival_time'  => $r->arrival_time->toIso8601String(),
-            'slot_code'     => $r->slot?->code,          // kosong = belum dapat parkir
-            'has_parking'   => $r->slot_id !== null,     // true = sudah dapat parkir
-            'is_overdue'    => $r->arrival_time->isPast(), // jam datang sudah lewat
-            'created_by'    => $r->creator?->username,
+            'id'                  => $r->id,
+            'customer_name'       => $r->customer_name,
+            'plate'               => $r->plate,
+            'vehicle_type'        => $r->vehicle_type,
+            'arrival_time'        => $r->arrival_time->toIso8601String(),
+            'status'              => $r->status,
+            'slot_code'           => $r->slot?->code ?? $r->parked_slot_code,
+            'preferred_slot_code' => $r->preferredSlot?->code,
+            'created_by'          => $r->creator?->username,
         ];
     }
 }

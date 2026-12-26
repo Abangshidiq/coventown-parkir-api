@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Events\ParkingChanged;
 use App\Services\SlotAssigner;
 use Closure;
 use Illuminate\Http\Request;
@@ -13,13 +14,11 @@ class AssignPendingSlots
     {
     }
 
-    /**
-     * Sebelum denah atau daftar reservasi dikirim, pilihkan dulu box untuk reservasi yang
-     * jendela 7 jamnya sudah tiba. Ini pengganti scheduler di hosting tanpa cron tiap menit.
-     */
     public function handle(Request $request, Closure $next): Response
     {
-        $this->assigner->assignPendingSafely();
+        if ($this->assigner->syncSafely() > 0) {
+            ParkingChanged::notify();
+        }
 
         return $next($request);
     }

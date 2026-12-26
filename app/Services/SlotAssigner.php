@@ -5,30 +5,89 @@ namespace App\Services;
 use App\Models\Reservation;
 use App\Models\Slot;
 use App\Models\SlotLog;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 
 class SlotAssigner
 {
-    /**
-     * Pilihkan box untuk semua reservasi yang sudah masuk jendela waktu dan belum punya box.
-     * Reservasi dengan jam datang paling awal dilayani lebih dulu.
-     * Berhenti kalau box kosong habis atau tidak ada lagi reservasi yang menunggu.
-     *
-     * @return int jumlah reservasi yang baru mendapat box
-     */
+    public function sync(): int
+    {
+        return $this->markLate() + $this->cancelStale() + $this->assignPending();
+    }
+
+    public function syncSafely(): int
+    {
+        try {
+            return $this->sync();
+        } catch (\Throwable $e) {
+            report($e);
+
+            return 0;
+        }
+    }
+
+    private function markLate(): int
+    {
+        $limit = now()->subMinutes((int) config('parking.late_after_minutes'));
+
+        $ids = Reservation::where('status', Reservation::MENUNGGU)
+            ->where('arrival_time', '<=', $limit)
+            ->pluck('id');
+
+        $changed = 0;
+
+        foreach ($ids as $id) {
+            $changed += DB::transaction(function () use ($id, $limit) {
+                $slotId = Reservation::whereKey($id)->value('slot_id');
+                if ($slotId) {
+                    Slot::whereKey($slotId)->lockForUpdate()->first();
+                }
+
+                $reservation = Reservation::lockForUpdate()->find($id);
+
+                if (! $reservation
+                    || $reservation->status !== Reservation::MENUNGGU
+                    || $reservation->arrival_time->gt($limit)
+                    || $reservation->slot_id != $slotId) {
+                    return 0;
+                }
+
+                if ($slotId) {
+                    SlotLog::create([
+                        'slot_id'     => $slotId,
+                        'user_id'     => null,
+                        'from_status' => 'booked',
+                        'to_status'   => 'empty',
+                        'note'        => "Reservasi {$reservation->customer_name} ({$reservation->plate}) telat, box dikosongkan",
+                    ]);
+                }
+
+                $reservation->update(['status' => Reservation::TELAT, 'slot_id' => null]);
+
+                return 1;
+            }, 3);
+        }
+
+        return $changed;
+    }
+
+    private function cancelStale(): int
+    {
+        return Reservation::where('status', Reservation::TELAT)
+            ->where('arrival_time', '<', now()->startOfDay())
+            ->where('arrival_time', '<=', now()->subHours((int) config('parking.cancel_after_hours')))
+            ->update(['status' => Reservation::BATAL]);
+    }
+
     public function assignPending(): int
     {
-        // Lepaskan dulu reservasi yang sudah lewat batas tunggu, supaya box-nya bisa dipakai lagi
-        $this->releaseExpired();
-
-        // Pemeriksaan murah dulu: kalau tidak ada yang menunggu, tidak perlu mengunci apa pun
-        if (! $this->adaYangMenunggu()) {
+        if (! $this->antrian($this->batasJendela())->exists()) {
             return 0;
         }
 
         $assigned = 0;
 
-        // Batas 100 putaran sebagai pengaman agar tidak pernah berputar tanpa henti
         for ($i = 0; $i < 100; $i++) {
             if (! $this->assignNext()) {
                 break;
@@ -40,171 +99,73 @@ class SlotAssigner
         return $assigned;
     }
 
-    /**
-     * Sama seperti assignPending, tapi tidak pernah melempar error:
-     * kegagalan hanya dicatat di log, sehingga permintaan yang memanggilnya tetap berhasil.
-     */
-    public function assignPendingSafely(): int
-    {
-        try {
-            return $this->assignPending();
-        } catch (\Throwable $e) {
-            report($e);
-
-            return 0;
-        }
-    }
-
-    /**
-     * Hapus reservasi yang jam datangnya sudah lewat batas tunggu (default 40 menit).
-     * Box yang dipegangnya otomatis kembali abu-abu dan dicatat di riwayat.
-     *
-     * @return int jumlah reservasi yang dilepas
-     */
-    public function releaseExpired(): int
-    {
-        // Pemeriksaan murah dulu: kalau tidak ada yang kedaluwarsa, tidak perlu mengunci apa pun
-        if (! Reservation::where('arrival_time', '<=', $this->batasKedaluwarsa())->exists()) {
-            return 0;
-        }
-
-        $released = 0;
-
-        // Batas 100 putaran sebagai pengaman agar tidak pernah berputar tanpa henti
-        for ($i = 0; $i < 100; $i++) {
-            $result = $this->releaseNext();
-
-            if ($result === null) {
-                break;
-            }
-
-            if ($result) {
-                $released++;
-            }
-        }
-
-        return $released;
-    }
-
-    /**
-     * Reservasi dengan jam datang sebelum batas ini sudah melewati waktu tunggu.
-     */
-    private function batasKedaluwarsa(): \Illuminate\Support\Carbon
-    {
-        return now()->subMinutes((int) config('parking.grace_minutes'));
-    }
-
-    /**
-     * Lepaskan satu reservasi yang kedaluwarsa.
-     * Mengembalikan true (dilepas), false (dilewati karena datanya baru berubah),
-     * atau null (tidak ada lagi yang kedaluwarsa).
-     */
-    private function releaseNext(): ?bool
-    {
-        $limit = $this->batasKedaluwarsa();
-
-        return DB::transaction(function () use ($limit) {
-            $candidate = Reservation::where('arrival_time', '<=', $limit)
-                ->orderBy('arrival_time')
-                ->orderBy('id')
-                ->first();
-
-            if (! $candidate) {
-                return null;
-            }
-
-            // Urutan kunci sama dengan satpam dan admin: box dulu, reservasi kemudian
-            if ($candidate->slot_id) {
-                Slot::whereKey($candidate->slot_id)->lockForUpdate()->first();
-            }
-
-            $reservation = Reservation::lockForUpdate()->find($candidate->id);
-
-            // Datanya baru berubah (dihapus satpam atau admin, jadwal diubah, atau box baru dipilih)
-            if (
-                ! $reservation
-                || $reservation->slot_id != $candidate->slot_id
-                || $reservation->arrival_time->gt($limit)
-            ) {
-                return false;
-            }
-
-            if ($reservation->slot_id) {
-                $menit = (int) config('parking.grace_minutes');
-
-                SlotLog::create([
-                    'slot_id'     => $reservation->slot_id,
-                    'user_id'     => null, // dikerjakan sistem
-                    'from_status' => 'booked',
-                    'to_status'   => 'empty',
-                    'note'        => "Reservasi {$reservation->customer_name} ({$reservation->plate}) "
-                        . "tidak datang dalam {$menit} menit, box dikosongkan",
-                ]);
-            }
-
-            $reservation->delete();
-
-            return true;
-        }, 3);
-    }
-
-    /**
-     * Batas waktu jendela: reservasi dengan jam datang sebelum batas ini sudah boleh dapat box.
-     */
-    private function batasJendela(): \Illuminate\Support\Carbon
+    private function batasJendela(): Carbon
     {
         return now()->addHours((int) config('parking.assign_hours_before'));
     }
 
-    private function adaYangMenunggu(): bool
+    private function antrian(Carbon $limit): Builder
     {
-        return Reservation::whereNull('slot_id')
-            ->where('arrival_time', '<=', $this->batasJendela())
-            ->exists();
+        return Reservation::where('status', Reservation::MENUNGGU)
+            ->where('vehicle_type', 'mobil')
+            ->whereNull('slot_id')
+            ->where('arrival_time', '<=', $limit);
     }
 
-    /**
-     * Pilihkan satu box untuk satu reservasi. Mengembalikan false kalau tidak ada yang bisa dikerjakan.
-     */
     private function assignNext(): bool
     {
-        $limit = $this->batasJendela();
+        $limit    = $this->batasJendela();
+        $fallback = now()->addHours((int) config('parking.manual_fallback_hours_before'));
 
-        return DB::transaction(function () use ($limit) {
-            // Box kosong yang belum dipegang reservasi, kode terkecil lebih dulu (P01, P02, ...)
-            $slot = Slot::where('status', 'empty')
-                ->whereDoesntHave('reservation')
-                ->orderBy('code')
-                ->lockForUpdate()
-                ->first();
-
-            if (! $slot) {
-                return false;
-            }
-
-            // Reservasi yang menunggu dan jamnya sudah masuk jendela, jam datang paling awal dulu
-            $reservation = Reservation::whereNull('slot_id')
-                ->where('arrival_time', '<=', $limit)
+        return DB::transaction(function () use ($limit, $fallback) {
+            // Urutan kunci: box dulu, baru reservasi
+            $slots = Slot::orderBy('code')->lockForUpdate()->get();
+            $queue = $this->antrian($limit)
                 ->orderBy('arrival_time')
                 ->orderBy('id')
                 ->lockForUpdate()
-                ->first();
+                ->get();
 
-            if (! $reservation) {
-                return false;
+            $held = Reservation::whereNotNull('slot_id')->pluck('slot_id');
+            $free = $slots->where('status', 'empty')->whereNotIn('id', $held);
+
+            // Box yang ditunggu pilihan manual tidak boleh diambil yang lain
+            $reserved = $queue
+                ->filter(fn (Reservation $r) => $r->preferred_slot_id && $r->arrival_time->gt($fallback))
+                ->pluck('preferred_slot_id');
+
+            foreach ($queue as $reservation) {
+                $slot   = $free->firstWhere('id', $reservation->preferred_slot_id);
+                $manual = $slot !== null;
+
+                if (! $slot) {
+                    // Masih lebih dari 1 jam: tetap tunggu box pilihan
+                    if ($reservation->preferred_slot_id && $reservation->arrival_time->gt($fallback)) {
+                        continue;
+                    }
+
+                    $slot = $free->whereNotIn('id', $reserved)->first();
+                }
+
+                if (! $slot) {
+                    continue;
+                }
+
+                $reservation->update(['slot_id' => $slot->id]);
+
+                SlotLog::create([
+                    'slot_id'     => $slot->id,
+                    'user_id'     => null,
+                    'from_status' => 'empty',
+                    'to_status'   => 'booked',
+                    'note'        => ($manual ? 'Box pilihan admin' : 'Dipilih otomatis')
+                        ." untuk reservasi {$reservation->customer_name} ({$reservation->plate})",
+                ]);
+
+                return true;
             }
 
-            $reservation->update(['slot_id' => $slot->id]);
-
-            SlotLog::create([
-                'slot_id'     => $slot->id,
-                'user_id'     => null, // dikerjakan sistem
-                'from_status' => 'empty',
-                'to_status'   => 'booked',
-                'note'        => "Dipilih otomatis untuk reservasi {$reservation->customer_name} ({$reservation->plate})",
-            ]);
-
-            return true;
+            return false;
         }, 3);
     }
 }
